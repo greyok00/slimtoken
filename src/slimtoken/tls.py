@@ -15,12 +15,10 @@ def make_client_tls_context(ca_path: Optional[str] = None,
     if insecure:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        return ctx
-
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    if ca_path:
+    elif ca_path:
         ctx.load_verify_locations(cafile=ca_path)
+    else:
+        ctx.load_default_certs()
     if cert_path and key_path:
         ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
     return ctx
@@ -37,7 +35,3 @@ def client_tls_from_env() -> Optional[ssl.SSLContext]:
             return make_client_tls_context(insecure=True)
         return None
     return make_client_tls_context(ca, cert, key, insecure)
-
-def wrap_client(sock, host: str, ctx: ssl.SSLContext):
-    """Wrap a plain socket in TLS for the given host."""
-    return ctx.wrap_socket(sock, server_hostname=host)

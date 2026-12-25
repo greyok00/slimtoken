@@ -6,6 +6,7 @@ Falls back to a chars/4 heuristic when tiktoken is not installed.
 from __future__ import annotations
 
 import base64
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -66,16 +67,19 @@ def _heuristic(text: str) -> int:
 _CACHE: "OrderedDict[int, int]" = OrderedDict()
 _CACHE_CAP = 8192
 
+_LOCK = threading.Lock()
+
 def _cached(key: int, fn):
-    v = _CACHE.get(key)
-    if v is not None:
-        _CACHE.move_to_end(key)
-        return v
+    with _LOCK:
+        v = _CACHE.get(key)
+        if v is not None:
+            _CACHE.move_to_end(key)
+            return v
     v = fn()
-    _CACHE[key] = v
-    _CACHE.move_to_end(key)
-    if len(_CACHE) > _CACHE_CAP:
-        _CACHE.popitem(last=False)
+    with _LOCK:
+        _CACHE[key] = v
+        if len(_CACHE) > _CACHE_CAP:
+            _CACHE.popitem(last=False)
     return v
 
 def count(text: str) -> int:
@@ -102,6 +106,10 @@ def count_bytes(data: bytes) -> int:
     return _cached(key, lambda: len(enc.encode(
         data.decode("utf-8", errors="replace"), disallowed_special=())))
 
+# Roughly what a vision model spends on one picture. Counting its encoded bytes
+# as text made one photo look like a full conversation.
+IMAGE_TOKENS = 1000
+
 def count_content(content: Any) -> int:
     """Count tokens in an Anthropic-style content string or block list."""
     if isinstance(content, str):
@@ -119,8 +127,8 @@ def count_content(content: Any) -> int:
                 total += count_content(block.get("content"))
             elif t == "tool_use":
                 total += max(1, len(jdumps(block.get("input", {}))) // 4)
-            elif t == "image":
-                total += 8
+            elif t in ("image", "image_url", "input_image"):
+                total += IMAGE_TOKENS
             else:
                 total += max(1, len(jdumps(block)) // 4)
         return total
@@ -134,7 +142,14 @@ def count_message(msg: Any) -> int:
     """Count tokens for one message (content plus a role overhead constant)."""
     if not isinstance(msg, dict):
         return max(1, len(str(msg)) // 4)
-    return count_content(msg.get("content")) + 4
+    total = count_content(msg.get("content")) + 4
+    # What rides along from other formats: the model's reasoning, Ollama images.
+    for key, value in (msg.get("_extra") or {}).items():
+        if key == "images" and isinstance(value, list):
+            total += IMAGE_TOKENS * len(value)
+        else:
+            total += count(value) if isinstance(value, str) else len(jdumps(value)) // 4
+    return total
 
 def count_messages(messages: List) -> Tuple[int, List[int]]:
     """Count tokens for a message list; returns the total and per-message sums."""
@@ -206,11 +221,3 @@ def message_prefix_sums(per_msg: List[int]) -> List[int]:
     for i, v in enumerate(per_msg):
         out[i + 1] = out[i] + v
     return out
-
-def char_budget_threshold(budget: int) -> int:
-    """Convert a token budget to a conservative character budget."""
-    return int(budget * 4 * 0.85)
-
-def estimate_tokens_obj(obj) -> int:
-    """Token estimate for a whole request object (0 for non-dicts)."""
-    return count_obj(obj) if isinstance(obj, dict) else 0

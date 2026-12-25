@@ -47,23 +47,20 @@ def split_fences(text: str) -> List[Tuple[bool, str]]:
     return segments
 
 def _minify_text_outside_fence(text: str) -> str:
-    text = re.sub(r"\n{3,}", "\n\n", text)
-
     text = re.sub(r"[ \t]+$", "", text, flags=re.MULTILINE)
-    return text
+    return re.sub(r"\n{3,}", "\n\n", text)
 
 def minify_text(text: str) -> str:
     """Collapse excess blank lines and trailing whitespace outside code fences."""
     if not text:
         return text
-    out = []
+    original, out = text, []
     for is_fence, seg in split_fences(text):
         out.append(seg if is_fence else _minify_text_outside_fence(seg))
 
     text = "".join(out)
-    text = re.sub(r"^\n+", "", text)
-    text = re.sub(r"\n+$", "", text)
-    return text
+    # Backends refuse an empty text block, so text of only blank lines stays.
+    return text.strip("\n") or original
 
 _TEXT_BLOCK = "text"
 

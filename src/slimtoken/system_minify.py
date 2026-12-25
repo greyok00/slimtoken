@@ -36,4 +36,4 @@ def minify_system(text: str) -> str:
             lines.append(ln)
         out.append("\n".join(lines))
     result = "".join(out)
-    return result.strip()
+    return result.strip() or text

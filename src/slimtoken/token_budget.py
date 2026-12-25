@@ -1,7 +1,7 @@
 """Drop the oldest messages whose sacrifice brings a request under a token budget.
 
-Dropped messages are stored in the artifact store first so their content
-stays retrievable; if storage refuses, the request is left untouched.
+A short note takes their place, so the model knows that the start is missing and
+what the user first asked for. The client still has the whole conversation.
 """
 
 from __future__ import annotations
@@ -57,55 +57,64 @@ def _valid_drop_points(msgs, k_max):
         if not bad:
             yield k
 
+def _first_ask(msgs) -> str:
+    """The first thing the user wrote: usually the task itself."""
+    for m in msgs:
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, list):
+                c = " ".join(str(b.get("text") or "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+            if isinstance(c, str) and c.strip() and not c.startswith(NOTE_HEAD):
+                return c.strip()
+    return ""
+
+NOTE_HEAD = "[slimtoken: the conversation did not fit"
+
+def _with_note(kept, dropped, room_chars: int):
+    """Say in the conversation itself that something is missing, and what the task was."""
+    ask = _first_ask(dropped)
+    note = f"{NOTE_HEAD}; its {len(dropped)} oldest messages were left out."
+    if ask and room_chars > 200:
+        cut = ask[:room_chars] + (" ..." if len(ask) > room_chars else "")
+        note += f' It began with the user asking: "{cut}"'
+    note += "]"
+    first = kept[0] if kept else None
+    if isinstance(first, dict) and first.get("role") == "user":
+        c = first.get("content")
+        if isinstance(c, str):
+            return [{**first, "content": f"{note}\n\n{c}"}] + kept[1:]
+        if isinstance(c, list) and not _has_tool_result(first):
+            return [{**first, "content": [{"type": "text", "text": note}] + c}] + kept[1:]
+    return [{"role": "user", "content": note}] + kept
+
 def enforce_budget(body: dict, token_budget: int, keep_last: int = 8,
                    stats: Dict | None = None) -> dict:
-    """Drop the oldest whole messages that are safe to drop until under ``token_budget``."""
+    """Drop the oldest whole messages that are safe to drop until under ``token_budget``.
+
+    It drops in steps of an eighth of the budget. Dropping just enough each time
+    moves the cut on every request, and the backend then has to read the whole
+    conversation again every time; in steps the cut stays put for a while.
+    """
     msgs = body.get("messages")
-    if not isinstance(msgs, list) or len(msgs) <= keep_last:
+    if token_budget <= 0 or not isinstance(msgs, list) or len(msgs) <= keep_last:
         return body
 
-    sys_tok = count_system(body.get("system"))
-    tools_tok = count_tools(body.get("tools"))
     msg_total, per_msg = count_messages(msgs)
     prefix = message_prefix_sums(per_msg)
-    total = sys_tok + tools_tok + msg_total
+    total = count_system(body.get("system")) + count_tools(body.get("tools")) + msg_total
     if total <= token_budget:
         return body
 
-    k_max = len(msgs) - keep_last
-    valid = list(_valid_drop_points(msgs, k_max))
+    valid = [k for k in _valid_drop_points(msgs, len(msgs) - keep_last) if k > 0]
     if not valid:
         return body
+    over, step = total - token_budget, max(1, token_budget // 8)
+    goal = -(-over // step) * step
+    chosen = next((k for k in valid if prefix[k] >= goal),
+                  next((k for k in valid if prefix[k] >= over), valid[-1]))
 
-    nb = dict(body)
-
-    chosen = None
-    for k in sorted(valid):
-        if k == 0:
-            continue
-        if (total - prefix[k]) <= token_budget:
-            chosen = k
-            break
-    if chosen is None:
-        chosen = max(valid)
-    if chosen <= 0:
-        return body
-    # Back every dropped message with a recallable artifact before removing
-    # it; if any store refuses the payload the message list is kept whole.
-    import json as _json
-    from . import artifacts
-
-    dropped = []
-    for m in msgs[:chosen]:
-        serialized = _json.dumps(m, ensure_ascii=False, default=str)
-        digest = artifacts.store(serialized, kind="budget", origin="token_budget")
-        if digest is None:
-            return body
-        dropped.append(digest)
-    nb["messages"] = msgs[chosen:]
     if stats is not None:
         stats["budget_dropped"] = chosen
         stats["budget_tokens_before"] = total
         stats["budget_tokens_after"] = total - prefix[chosen]
-        stats["budget_digests"] = dropped
-    return nb
+    return {**body, "messages": _with_note(msgs[chosen:], msgs[:chosen], min(1500, token_budget // 3))}

@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slimtoken"
-version = "0.9.3"
-description = "A standalone token-optimization + memory layer for LLM requests: minifies tools, system prompts, and message history, dedups tool results, distills old turns, and prunes to a token budget. Runs as an async proxy for Anthropic / OpenAI / Ollama, an MCP server, a CLI, or a plain Python import."
+version = "1.0.0"
+description = "Makes LLM requests smaller: tidies tools, system prompts and messages, points repeated tool results to their first copy, and keeps the conversation inside a token budget. Runs as an async proxy for Anthropic / OpenAI / Ollama, an MCP server, a CLI, or a plain Python import."
 readme = "README.md"
 requires-python = ">=3.13"
 license = "Apache-2.0"
 authors = [{name = "slimtoken"}]
-keywords = ["llm", "anthropic", "openai", "ollama", "proxy", "minify", "context", "llama-server", "async", "mcp", "memory", "agent", "persistence"]
+keywords = ["llm", "anthropic", "openai", "ollama", "proxy", "minify", "context", "llama-server", "async", "mcp", "agent"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.13",
@@ -26,7 +26,6 @@ dependencies = [
 
 [project.optional-dependencies]
 uvloop = ["uvloop>=0.19"]
-mcp = ["mcp>=1.0"]
 dev = ["pytest>=7.0", "mypy>=1.0"]
 
 [project.urls]
@@ -38,8 +37,6 @@ Issues = "https://github.com/greyok00/slimtoken/issues"
 slimtoken = "slimtoken.cli:main"
 slimtoken-serve = "slimtoken.proxy:main"
 slimtoken-mcp = "slimtoken.mcp_server.server:main"
-slimtoken-memory-mcp = "slimtoken.memory.mcp_server:main"
-slimtoken-reframe-mcp = "slimtoken.mcp_server.prompt_reframe_server:main"
 
 [tool.setuptools.package-data]
 slimtoken = ["data/*.tiktoken"]

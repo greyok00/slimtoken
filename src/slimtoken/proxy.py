@@ -1,6 +1,6 @@
 """Local optimization proxy: minifies request bodies bound upstream,
-streams responses back through the optional output filter, and exports
-usage/latency metrics on GET /metrics.
+streams responses back unchanged, and exports usage/latency metrics on
+GET /metrics.
 """
 
 from __future__ import annotations
@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,7 +18,8 @@ from typing import Dict, Optional, Tuple
 
 import httpx
 
-from .pipeline import minify_request
+from .pipeline import MinifyConfig, minify_request
+from .tls import client_tls_from_env
 from .upstream import Upstream
 from ._deps import jloads, jdumps
 from . import adapters
@@ -26,8 +29,8 @@ _metrics: Dict = {
     "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
     "requests": 0, "total_time_s": 0.0, "started_at": datetime.now().isoformat(),
     "current_tok_s": 0.0, "avg_tok_s": 0.0,
-    # 2026-11-19: true generation speed, separate from end-to-end average.
-    "gen_tok_s": 0.0, "generation_time_s": 0.0,
+    # True generation speed, separate from end-to-end average.
+    "gen_tok_s": 0.0, "generation_time_s": 0.0, "generation_tokens": 0,
 
     "latency": {
         "proxy_ingress": 0.0,
@@ -43,12 +46,8 @@ _HOP_BY_HOP = {"host", "content-length", "transfer-encoding", "expect",
                "upgrade"}
 
 # ===================== WEB LANES (web_search / web_fetch) =====================
-# 2026-11-11 (owner order: "make a proxy for web search to use or somehow fix
-# slimtoken to do that ... if others use it then it will work"): pi's web tools
-# POST /api/web_search|/api/web_fetch at the local ollama address — which was
-# dead (or lacking the routes) on every box that hit the "fetch failed" loop.
-# Serving the routes HERE means every slimtoken deployment exposes them on the
-# same port as the model lane; any ollama client + pi tool just works.
+# Ollama-style web tools ask the model's address for these routes, and not every
+# Ollama has them. Answering here gives every client them on the same port.
 
 _WEB_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
 _SEARXNG_URL = os.environ.get("SLIMTOKEN_SEARXNG", "http://127.0.0.1:8888")
@@ -127,18 +126,19 @@ def _record(pt: int, ct: int, elapsed: float, lat: dict):
     _metrics["total_tokens"] += pt + ct
     _metrics["requests"] += 1
     _metrics["total_time_s"] += elapsed
-    # 2026-11-19 (owner: "it's not tracking correctly"): generation speed is
+    # Generation speed is
     # completion tokens over time spent generating, not over total time. Total
     # time includes prefill, so a 1.7k-token prompt made a 6.8 tok/s turn read
     # as 0.6 tok/s. avg_tok_s stays as the end-to-end average for the record.
     gen_s = float(lat.get("generation") or 0)
-    if gen_s > 0 and ct > 0:
+    # An answer that is not streamed arrives in one piece: no speed to measure.
+    if gen_s > 0.05 and ct > 1:
         _metrics["current_tok_s"] = round(ct / gen_s, 1)
         _metrics["generation_time_s"] = round(
             _metrics["generation_time_s"] + gen_s, 4)
-    if _metrics["generation_time_s"] > 0 and _metrics["completion_tokens"] > 0:
+        _metrics["generation_tokens"] += ct
         _metrics["gen_tok_s"] = round(
-            _metrics["completion_tokens"] / _metrics["generation_time_s"], 1)
+            _metrics["generation_tokens"] / _metrics["generation_time_s"], 1)
     if _metrics["total_time_s"] > 0 and _metrics["completion_tokens"] > 0:
         _metrics["avg_tok_s"] = round(
             _metrics["completion_tokens"] / _metrics["total_time_s"], 1)
@@ -156,7 +156,7 @@ def _metrics_json() -> str:
     m["minify"].pop("history_60s", None)
     return json.dumps(m, indent=2)
 
-# 2026-11-08 owner: the stats path is read from env at _record_minify() time,
+# The stats path is read from env at _record_minify() time,
 # so `slimtoken serve` started by a systemd unit (env set there) still emits
 # the ledger even if this module was imported before the env was visible.
 _MINIFY_STATS_FILE = os.environ.get("SLIMTOKEN_STATS_FILE") or None
@@ -168,7 +168,13 @@ _minify_stats = {
 _MINIFY_HIST_CAP = 60
 _STATS_WARNED = False
 
+_STATS_LOCK = threading.Lock()
+
 def _record_minify(stats) -> None:
+    with _STATS_LOCK:
+        _record_minify_locked(stats)
+
+def _record_minify_locked(stats) -> None:
     global _MINIFY_STATS_FILE
     # late env read: unit files / launchers set SLIMTOKEN_STATS_FILE in their
     # own Environment=, which may land after this module was first imported.
@@ -194,7 +200,7 @@ def _record_minify(stats) -> None:
         hist.append({"ts": _minify_stats["last_run_ts"], "saved_pct": saved_pct})
         if len(hist) > _MINIFY_HIST_CAP:
             del hist[:-_MINIFY_HIST_CAP]
-        tmp = _MINIFY_STATS_FILE + ".tmp"
+        tmp = f"{_MINIFY_STATS_FILE}.{os.getpid()}.tmp"
         # the README's systemd unit points SLIMTOKEN_STATS_FILE at
         # /var/lib/slimtoken/stats.json; without this the write dies on the
         # missing parent dir and the ledger never appears, silently.
@@ -219,17 +225,7 @@ def _bool_env(name: str, default: bool) -> bool:
         return default
     return v.strip().lower() in ("1", "true", "yes", "on")
 
-from .profiles import build_config as build_minify_cfg  # noqa: E402
-
-_CFG = build_minify_cfg()
-
-def _build_out_filter():
-    try:
-        from .output_filter import from_env
-        return from_env()
-    except Exception as e:
-        print(f"[proxy] output_filter unavailable: {e}", file=sys.stderr)
-        return None
+_CFG = MinifyConfig.from_env()
 
 @dataclass
 class RequestContext:
@@ -253,40 +249,6 @@ class RequestContext:
             "total": max(0.0, self.t4 - self.t0),
         }
 
-def _dechunk(data: bytes):
-    out = bytearray(); i = 0; n = len(data)
-    while True:
-        crlf = data.find(b"\r\n", i)
-        if crlf < 0:
-            return None
-        try:
-            size = int(data[i:crlf].split(b";")[0].strip(), 16)
-        except ValueError:
-            return None
-        i = crlf + 2
-        if size == 0:
-            break
-        if i + size + 2 > n:
-            return None
-        out += data[i:i + size]
-        i += size + 2
-    return bytes(out)
-
-_FAST_PATH_MAX = 4096
-
-def _is_fast_path(body: bytes) -> bool:
-    if not _CFG.enabled_stages:
-        return True
-    if len(body) > _FAST_PATH_MAX:
-        return False
-
-    if (b'"tool_result"' in body or b'"tools"' in body or b'"system"' in body
-            or b'"tool_calls"' in body or b'"role": "tool"' in body
-            or b'"role":"tool"' in body):
-        return False
-
-    return False
-
 def _minify_body(body: bytes, fmt: str = "anthropic") -> bytes:
     try:
         parsed = jloads(body)
@@ -297,56 +259,43 @@ def _minify_body(body: bytes, fmt: str = "anthropic") -> bytes:
         try:
             if fmt != "anthropic":
                 parsed = adapters.to_canonical(parsed, fmt)
-            if _CFG.enabled_stages:
-                parsed, stats = minify_request(parsed, _CFG)
-                print(f"[proxy] minify ({fmt}): {stats.summary()}", file=sys.stderr)
-                _record_minify(stats)
+            parsed, stats = minify_request(parsed, _CFG)
+            print(f"[proxy] minify ({fmt}): {stats.summary()}", file=sys.stderr)
+            _record_minify(stats)
             if fmt != "anthropic":
                 parsed = adapters.from_canonical(parsed, fmt)
+            return jdumps(parsed)
         except Exception as e:
             # parsed may be half-converted here: forward the untouched original.
             print(f"[proxy] minify failed (passthrough): {e}", file=sys.stderr)
-            return body
-        return jdumps(parsed)
     return body
 
-def _extract_usage(tail: bytes) -> tuple:
-    pt, ct = 0, 0
+_IN_RE = re.compile(rb'"(?:prompt_tokens|input_tokens|prompt_eval_count)"\s*:\s*(\d+)')
+_OUT_RE = re.compile(rb'"(?:completion_tokens|output_tokens|eval_count)"\s*:\s*(\d+)')
 
-    has_data = b"\ndata:" in tail or tail.lstrip().startswith(b"data:")
-    if has_data:
-        for line in tail.split(b"\n"):
-            s = line.strip()
-            if not s.startswith(b"data:"):
-                continue
-            payload = s[5:].lstrip()
-            if b"usage" not in payload and b"_tokens" not in payload:
-                continue
-            try:
-                obj = jloads(payload)
-            except Exception:
-                continue
-            u = obj.get("usage", {}) if isinstance(obj, dict) else {}
-            if not isinstance(u, dict) or not u:
-                continue
-            pt = u.get("prompt_tokens") or u.get("input_tokens") or pt
-            ct = u.get("completion_tokens") or u.get("output_tokens") or ct
-            if pt or ct:
-                return pt, ct
+def _extract_usage(data: bytes) -> tuple:
+    """Token counts of any backend's reply, whole or streamed. Counts only grow
+    during a stream, so the largest is the final one. Quotes inside the model's
+    own text are escaped and never match."""
+    return (max(map(int, _IN_RE.findall(data)), default=0),
+            max(map(int, _OUT_RE.findall(data)), default=0))
 
-    if not has_data:
-        try:
-            obj = jloads(tail)
-        except Exception:
-            return pt, ct
-        if isinstance(obj, dict):
-            u = obj.get("usage")
-            if isinstance(u, dict) and u:
-                pt = u.get("prompt_tokens") or u.get("input_tokens") or 0
-                ct = u.get("completion_tokens") or u.get("output_tokens") or 0
-    return pt, ct
+class BadRequest(Exception):
+    """The request did not arrive whole; forwarding it would lose the user's words."""
 
-async def _read_request(reader: asyncio.StreamReader) -> Optional[tuple]:
+async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
+    out = bytearray()
+    while True:
+        size = int((await reader.readuntil(b"\r\n")).split(b";")[0].strip(), 16)
+        if size:
+            out += await reader.readexactly(size)
+            await reader.readexactly(2)
+            continue
+        while (await reader.readuntil(b"\r\n")).strip():
+            pass  # trailers
+        return bytes(out)
+
+async def _read_request(reader: asyncio.StreamReader, writer=None) -> Optional[tuple]:
     try:
         head = await reader.readuntil(b"\r\n\r\n")
     except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
@@ -366,18 +315,15 @@ async def _read_request(reader: asyncio.StreamReader) -> Optional[tuple]:
     body = b""
     te = headers.get("transfer-encoding", "").lower()
     cl = headers.get("content-length")
-    if "chunked" in te:
-        term = b"\r\n0\r\n\r\n"
-        try:
-            body = await reader.readuntil(term)
-        except Exception:
-            pass
-        body = _dechunk(body or b"") or body
-    elif cl is not None:
-        try:
+    if writer is not None and headers.get("expect", "").lower() == "100-continue":
+        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+    try:
+        if "chunked" in te:
+            body = await _read_chunked(reader)
+        elif cl is not None:
             body = await reader.readexactly(int(cl))
-        except Exception:
-            pass
+    except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, ValueError) as e:
+        raise BadRequest(f"request body incomplete: {e}") from None
     return method, path, headers, body
 
 def _forward_headers(headers: dict, host: str, length: int) -> dict:
@@ -394,138 +340,117 @@ def _forward_headers(headers: dict, host: str, length: int) -> dict:
     out["Connection"] = "close"
     return out
 
+async def _reply(writer, status: str, data: bytes = b"") -> None:
+    writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+                 f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
+    await writer.drain()
+
+async def _web_lane(name: str, path: str, body: bytes) -> dict:
+    """/api/web_search {query, max_results} and /api/web_fetch {url}; both also
+    without /api and as GET with a query string."""
+    from urllib.parse import parse_qsl, urlsplit
+    args = dict(parse_qsl(urlsplit(path).query))
+    try:
+        posted = jloads(body) if body else {}
+        args.update(posted if isinstance(posted, dict) else {})
+    except Exception:
+        pass
+    try:
+        if name == "web_fetch":
+            return await asyncio.to_thread(web_fetch_sync, str(args.get("url") or "").strip())
+        query = str(args.get("query") or args.get("q") or "").strip()
+        if not query:
+            return {"error": "query required"}
+        lane, results = await asyncio.to_thread(
+            web_search_sync, query, max(1, min(int(args.get("max_results") or 8), 25)))
+        return {"query": query, "lane": lane, "results": results}
+    except Exception as e:
+        return {"error": str(e)}
+
+async def _relay(writer, client, upstream, ctx, method, path, headers, body) -> None:
+    fmt = adapters.detect(path)
+    if method == "POST" and fmt:
+        # On a thread: a huge conversation must not freeze everyone else's stream.
+        body = await asyncio.to_thread(_minify_body, body, fmt)
+    ctx.t2 = time.perf_counter()
+    fwd = _forward_headers(headers, f"{upstream.host}:{upstream.port}", len(body))
+    seen, started = bytearray(), False
+    try:
+        # No limit on silence: a local model can read a long prompt for many
+        # minutes, and a client that gives up ends this at once (see _handle).
+        async with client.stream(method, upstream.base_url + path, content=body, headers=fwd,
+                                 timeout=httpx.Timeout(None, connect=10.0)) as resp:
+            out_h = [f"HTTP/1.1 {resp.status_code} {resp.reason_phrase}\r\n"]
+            out_h += [f"{k}: {v}\r\n" for k, v in resp.headers.multi_items()
+                      if k.lower() not in ("transfer-encoding", "connection",
+                                           "content-length", "content-encoding")]
+            started = True
+            writer.write(("".join(out_h) + "Connection: close\r\n\r\n").encode())
+            await writer.drain()
+
+            async for chunk in resp.aiter_bytes():
+                if not chunk:
+                    continue
+                if not ctx.t3:
+                    ctx.t3 = time.perf_counter()
+                seen += chunk
+                if len(seen) > 24576:  # usage stands at the start or the end
+                    del seen[4096:-16384]
+                writer.write(chunk)
+                await writer.drain()
+    except httpx.RequestError as e:
+        print(f"[proxy] upstream error: {type(e).__name__}: {e}", file=sys.stderr)
+        if not started:
+            await _reply(writer, "502 Bad Gateway", jdumps({"error": {
+                "type": "upstream_error", "message": f"no answer from {upstream.base_url}: {type(e).__name__}"}}))
+        return
+    ctx.t4 = time.perf_counter()
+    ctx.pt, ctx.ct = _extract_usage(bytes(seen))
+
 async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                    client: httpx.AsyncClient, upstream: Upstream, req_id: int):
     ctx = RequestContext(request_id=req_id, t0=time.perf_counter())
     try:
-        req = await _read_request(reader)
+        try:
+            req = await _read_request(reader, writer)
+        except BadRequest as e:
+            print(f"[proxy] #{req_id} {e}", file=sys.stderr)
+            await _reply(writer, "400 Bad Request", jdumps({"error": {"type": "bad_request", "message": str(e)}}))
+            return
         if req is None:
             return
         method, path, headers, body = req
         ctx.t1 = time.perf_counter()
+        route = path.split("?", 1)[0].strip("/").removeprefix("api/")
 
-        if method == "GET" and path == "/metrics":
-            m = _metrics_json().encode()
-            head = (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    f"Content-Length: {len(m)}\r\nConnection: close\r\n\r\n").encode() + m
-            writer.write(head)
-            await writer.drain()
+        if method == "GET" and route == "metrics":
+            await _reply(writer, "200 OK", _metrics_json().encode())
+            return
+        if route in ("web_search", "web_fetch"):
+            await _reply(writer, "200 OK", jdumps(await _web_lane(route, path, body)))
             return
 
-        # ---- web lanes (2026-11-11, owner order) -------------------------
-        # POST /api/web_search {query, max_results?} -> {lane, results[]}
-        # POST/GET /api/web_fetch {url} -> {url, status, text}
-        # Mirrored on non-prefixed /web_search and /web_fetch too.
-        if path.strip("/") in ("api/web_search", "web_search"):
-            try:
-                args = jloads(body.decode("utf-8", "replace")) if body else {}
-            except Exception:
-                args = {}
-            query = str(args.get("query") or args.get("q") or "").strip()
-            if not query:
-                # GET query-string form
-                import urllib.parse as _up
-                qs = _up.parse_qs(_up.urlparse(path).query)
-                query = (qs.get("q") or qs.get("query") or [""])[0].strip()
-            if not query:
-                out = jdumps({"error": "query required"})
-            else:
-                try:
-                    lane, results = await asyncio.to_thread(
-                        web_search_sync, query,
-                        max(1, min(int(args.get("max_results", 8)), 25)))
-                    out = jdumps({"query": query, "lane": lane, "results": results})
-                except Exception as e:
-                    out = jdumps({"error": str(e)})
-            head = (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    f"Content-Length: {len(out)}\r\nConnection: close\r\n\r\n").encode() + out
-            writer.write(head)
-            await writer.drain()
+        # Watch the client while the backend works: when it hangs up, stop the
+        # backend too, or the model goes on for minutes with nobody listening.
+        work = asyncio.ensure_future(_relay(writer, client, upstream, ctx, method, path, headers, body))
+        gone = asyncio.ensure_future(reader.read(1))
+        await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not work.done() and (gone.exception() is not None or not gone.result()):
+            work.cancel()
+            print(f"[proxy] #{req_id} client hung up; backend request stopped", file=sys.stderr)
+        gone.cancel()
+        await asyncio.gather(work, gone, return_exceptions=True)
+        if work.cancelled():
             return
-
-        if path.strip("/") in ("api/web_fetch", "web_fetch"):
-            try:
-                args = jloads(body.decode("utf-8", "replace")) if body else {}
-            except Exception:
-                args = {}
-            url = str(args.get("url") or "").strip()
-            if not url:
-                import urllib.parse as _up
-                qs = _up.parse_qs(_up.urlparse(path).query)
-                url = (qs.get("url") or [""])[0].strip()
-            try:
-                payload = await asyncio.to_thread(web_fetch_sync, url)
-                out = jdumps(payload)
-            except Exception as e:
-                out = jdumps({"error": str(e)})
-            head = (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    f"Content-Length: {len(out)}\r\nConnection: close\r\n\r\n").encode() + out
-            writer.write(head)
-            await writer.drain()
+        if work.exception() is not None:
+            raise work.exception()
+        if not ctx.t4:
             return
-        # ---- end web lanes -----------------------------------------------
-
-        if method == "POST" and not _is_fast_path(body):
-            out_body = _minify_body(body, adapters.detect(path) or "anthropic")
-        else:
-            out_body = body
-        ctx.t2 = time.perf_counter()
-
-        url = upstream.base_url + path
-        fwd = _forward_headers(headers, f"{upstream.host}:{upstream.port}", len(out_body))
-
-        tail = bytearray()
-        first = True
-        try:
-            async with client.stream(method, url, content=out_body, headers=fwd,
-                                      timeout=httpx.Timeout(600.0, connect=10.0)) as resp:
-                out_h = [f"HTTP/1.1 {resp.status_code} {resp.reason_phrase}\r\n"]
-                for k, v in resp.headers.items():
-                    if k.lower() in ("transfer-encoding", "connection",
-                                     "content-length", "content-encoding"):
-                        continue
-                    out_h.append(f"{k}: {v}\r\n")
-                out_h.append("Connection: close\r\n")
-                writer.write(("".join(out_h) + "\r\n").encode())
-                await writer.drain()
-
-                out_filter = _build_out_filter()
-                async for chunk in resp.aiter_bytes():
-                    if not chunk:
-                        continue
-                    if first:
-                        ctx.t3 = time.perf_counter()
-                        first = False
-                    emit = out_filter.feed(chunk) if out_filter is not None else chunk
-                    if emit:
-                        writer.write(emit)
-                        await writer.drain()
-                    if out_filter is not None and out_filter._closed:
-                        break
-
-                    tail += chunk
-                    if len(tail) > 16384:
-                        del tail[:-16384]
-                if out_filter is not None and not out_filter._closed:
-                    tail_emit = out_filter.finish()
-                    if tail_emit:
-                        writer.write(tail_emit)
-                        await writer.drain()
-        except httpx.RequestError as e:
-            err = b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
-            writer.write(err)
-            await writer.drain()
-            print(f"[proxy] upstream error: {e}", file=sys.stderr)
-            return
-
-        ctx.t4 = time.perf_counter()
         elapsed = ctx.t4 - ctx.t0
-        pt, ct = _extract_usage(bytes(tail))
-        ctx.pt, ctx.ct = pt, ct
-        if ct or pt:
-            _record(pt, ct, elapsed, ctx.lat())
-            tok_s = round(ct / (ctx.t4 - ctx.t3), 1) if ctx.t4 > ctx.t3 else 0
-            print(f"[proxy] #{req_id} {pt}in->{ct}out ({tok_s} tok/s) "
+        if ctx.ct or ctx.pt:
+            _record(ctx.pt, ctx.ct, elapsed, ctx.lat())
+            tok_s = round(ctx.ct / (ctx.t4 - ctx.t3), 1) if ctx.t3 and ctx.t4 - ctx.t3 > 0.05 else "-"
+            print(f"[proxy] #{req_id} {ctx.pt}in->{ctx.ct}out ({tok_s} tok/s) "
                   f"ingress={ctx.t1-ctx.t0:.3f}s opt={ctx.t2-ctx.t1:.3f}s "
                   f"ttft={ctx.t3-ctx.t2:.3f}s gen={ctx.t4-ctx.t3:.3f}s",
                   file=sys.stderr)
@@ -533,8 +458,10 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
             print(f"[proxy] #{req_id} no-usage ingress={ctx.t1-ctx.t0:.3f}s "
                   f"opt={ctx.t2-ctx.t1:.3f}s ttft={(ctx.t3-ctx.t2) if ctx.t3 else 0:.3f}s",
                   file=sys.stderr)
+    except (ConnectionError, asyncio.CancelledError):
+        pass
     except Exception as e:
-        print(f"[proxy] handle error: {e}", file=sys.stderr)
+        print(f"[proxy] handle error: {type(e).__name__}: {e}", file=sys.stderr)
     finally:
         try:
             writer.close()
@@ -567,7 +494,7 @@ def main(argv=None):
     parser.add_argument("--upstream", default=None,
                         help="backend base URL (default: SLIMTOKEN_UPSTREAM)")
     args = parser.parse_args(argv)
-    if os.environ.get("SLIMTOKEN_UPSTREAM") is None and args.upstream:
+    if args.upstream:
         os.environ["SLIMTOKEN_UPSTREAM"] = args.upstream
     port = args.port if args.port is not None else int(
         os.environ.get("SLIMTOKEN_PORT", os.environ.get("PORT", "8181")))
@@ -577,8 +504,8 @@ def main(argv=None):
     limits = httpx.Limits(max_keepalive_connections=64, max_connections=512)
     client = httpx.AsyncClient(
         http2=_bool_env("SLIMTOKEN_HTTP2", False),
-        limits=limits, timeout=httpx.Timeout(600.0, connect=10.0),
-        trust_env=False)
+        limits=limits, trust_env=False,
+        verify=client_tls_from_env() or True)
 
     req_counter = 0
 
@@ -595,7 +522,7 @@ def main(argv=None):
         print(f"[proxy] slimtoken v{__version__} listening on {bound[0]}:{bound[1]} "
               f"-> {upstream.base_url} (tls={upstream.tls}, uvloop={uv}, http2={_bool_env('SLIMTOKEN_HTTP2', False)})",
               file=sys.stderr)
-        print(f"[proxy] minify stages: {sorted(_CFG.enabled_stages) or 'OFF'}", file=sys.stderr)
+        print(f"[proxy] token budget {_CFG.token_budget}, newest {_CFG.keep_last} messages untouched", file=sys.stderr)
         try:
             async with server:
                 await server.serve_forever()

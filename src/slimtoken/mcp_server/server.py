@@ -17,15 +17,21 @@ def _send(obj: Dict[str, Any]) -> None:
     sys.stdout.flush()
 
 def _read() -> Optional[Dict[str, Any]]:
-    line = sys.stdin.readline()
-    if not line:
-        return None
-    try:
-        return json.loads(line)
-    except Exception as e:
+    """The next request, or None once the client has gone. A line that is not a
+    request is answered with an error and does not end the server."""
+    for line in iter(sys.stdin.readline, ""):
+        if not line.strip():
+            continue
+        try:
+            req = json.loads(line)
+            if isinstance(req, dict):
+                return req
+            why = "not an object"
+        except ValueError as e:
+            why = str(e)
         _send({"jsonrpc": "2.0", "id": None,
-               "error": {"code": -32700, "message": f"parse error: {e}"}})
-        return None
+               "error": {"code": -32700, "message": f"parse error: {why}"}})
+    return None
 
 def _result(id_: Any, result: Any) -> None:
     _send({"jsonrpc": "2.0", "id": id_, "result": result})

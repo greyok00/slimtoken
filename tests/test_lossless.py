@@ -72,8 +72,7 @@ def test_fresh_repeat_result_is_shown():
         "because 0", "because 1", "because 2"]
 
 
-def test_old_repeats_are_still_compacted(tmp_path, monkeypatch):
-    monkeypatch.setenv("SLIMTOKEN_ARTIFACT_DIR", str(tmp_path))
+def test_old_repeats_point_to_the_first_copy():
     msgs = [{"role": "user", "content": "go"}]
     for i in range(10):
         msgs += [{"role": "assistant", "content": [{"type": "tool_use", "id": f"c{i}", "name": "b", "input": {}}]},
@@ -84,8 +83,7 @@ def test_old_repeats_are_still_compacted(tmp_path, monkeypatch):
     assert all("identical to an earlier" in r for r in res[1:-4]) and stats.dedup_count == 5
 
 
-def test_user_words_are_never_edited(monkeypatch):
-    monkeypatch.delenv("SLIMTOKEN_LOOPGUARD", raising=False)
+def test_user_words_are_never_edited():
     msgs = [{"role": "user", "content": "restart it"}, {"role": "assistant", "content": "ok"},
             {"role": "user", "content": "restart it"}, {"role": "assistant", "content": "ok"},
             {"role": "user", "content": "well?"}]
@@ -101,7 +99,7 @@ def test_tool_keeps_instructions_and_parameters():
     desc = "Use this tool to search the web. " + ("More detail. " * 20).strip() + "\n```\na\n```\nor\n```\nb\n```"
     t = {"name": "x", "description": desc, "input_schema": {"title": "X", "properties": {
         "title": {"type": "string", "title": "Title"}}}}
-    out = minify_tool(t, set())
+    out = minify_tool(t)
     assert out["description"] == desc
     assert out["input_schema"] == t["input_schema"]
 
@@ -112,13 +110,76 @@ def test_failure_forwards_the_original(monkeypatch):
     assert proxy._minify_body(raw, "openai") == raw
 
 
-def test_dedup_off_switch_is_obeyed(monkeypatch):
-    from slimtoken.pipeline import minify_request
-    from slimtoken.profiles import build_config
-    monkeypatch.setenv("SLIMTOKEN_MODE", "code")
-    monkeypatch.setenv("SLIMTOKEN_MINIFY_DEDUP", "0")
-    monkeypatch.setenv("SLIMTOKEN_MINIFY_DISTILL", "0")
-    big = "same result line\n" * 60
-    msgs = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": str(i), "content": big}]} for i in range(30)]
-    out, _ = minify_request({"messages": msgs}, build_config())
-    assert all("omitted" not in str(m) for m in out["messages"])
+def _session(n, text=lambda i: BIG):
+    msgs = [{"role": "user", "content": "the task"}]
+    for i in range(n):
+        msgs += [_call(i), _res(i, text(i))]
+    return msgs
+
+
+def test_nothing_is_written_to_disk(tmp_path, monkeypatch):
+    """A session with repeats and a full budget leaves no file behind."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SLIMTOKEN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(proxy, "_CFG", MinifyConfig(token_budget=3000, keep_last=4))
+    out = _serve(_session(80, lambda i: f"{i % 40} " + BIG))
+    assert "did not fit" in str(out)
+    assert list(tmp_path.rglob("*")) == []
+
+
+def test_the_caller_keeps_its_own_request():
+    body = {"system": "a\n\n\n\nb", "messages": _canonical(_session(12))}
+    before = copy.deepcopy(body)
+    out, stats = minify_request(body, MinifyConfig())
+    assert body == before and stats.dedup_count > 0 and not stats.errors
+
+
+def _canonical(msgs):
+    return adapters.to_canonical({"messages": copy.deepcopy(msgs)}, "openai")["messages"]
+
+
+def test_the_start_of_the_request_never_changes_as_it_grows():
+    """The backend reuses its work on the part that stays the same."""
+    msgs = _canonical(_session(20))
+    before = None
+    for n in range(12, len(msgs), 2):
+        out, _ = minify_request({"messages": msgs[:n]}, MinifyConfig(keep_last=8))
+        settled = out["messages"][:n - 8]
+        assert before is None or settled[:len(before)] == before
+        before = settled
+
+
+def test_a_pointer_always_has_its_full_copy():
+    """Also when the first copies went because the conversation did not fit."""
+    msgs = _canonical(_session(60, lambda i: f"result {i % 3}\n" + BIG))
+    out, stats = minify_request({"messages": msgs}, MinifyConfig(token_budget=4000, keep_last=4))
+    assert stats.budget_dropped and stats.dedup_count and not stats.errors
+    full = set()
+    for m in out["messages"]:
+        for b in m["content"] if isinstance(m["content"], list) else []:
+            if b.get("type") == "tool_result":
+                text = b["content"] if isinstance(b["content"], str) else b["content"][0]["text"]
+                if text.startswith("[identical"):
+                    assert any(f"result {i}" in text and i in full for i in range(3))
+                else:
+                    full.add(int(text.split()[1]))
+
+
+def test_pictures_are_never_pointed_away_and_are_counted_fairly():
+    pic = [{"type": "image", "source": {"type": "base64", "data": "A" * 400_000}}]
+    msgs = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": str(i), "content": pic}]}
+            for i in range(20)]
+    out, stats = minify_request({"messages": msgs}, MinifyConfig())
+    assert out["messages"] == msgs
+    assert stats.tokens_in < 30_000
+
+
+@pytest.mark.parametrize("value,want", [("", 131072), ("abc", 131072), ("5000", 5000), ("0", 0)])
+def test_budget_setting(monkeypatch, value, want):
+    monkeypatch.setenv("SLIMTOKEN_MINIFY_BUDGET", value)
+    assert MinifyConfig.from_env().token_budget == want
+
+
+def test_no_limit_drops_nothing():
+    msgs = _canonical(_session(30, lambda i: f"{i} " + BIG))
+    assert minify_request({"messages": msgs}, MinifyConfig(token_budget=0))[0]["messages"] == msgs

@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install package + test deps
-        run: pip install -e '.[dev,mcp]' pytest httpx
+        run: pip install -e '.[dev]'
       - name: Run test suite
         run: pytest tests/ -v
 
@@ -50,12 +50,9 @@ jobs:
       - name: Clean venv install from wheel
         run: |
           python -m venv /tmp/vv
-          /tmp/vv/bin/pip install dist/slimtoken-*.whl mcp
+          /tmp/vv/bin/pip install dist/slimtoken-*.whl
       - name: Entry-point smoke tests
         run: |
-          /tmp/vv/bin/slimtoken modes
           /tmp/vv/bin/slimtoken optimize --help
           /tmp/vv/bin/slimtoken-serve --help
           /tmp/vv/bin/slimtoken-mcp --help
-          /tmp/vv/bin/slimtoken-memory-mcp --help
-          /tmp/vv/bin/slimtoken-reframe-mcp --help
