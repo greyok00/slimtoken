@@ -8,7 +8,7 @@
 
 It rewrites each request before it leaves your machine: duplicate tool output is collapsed to a short pointer, old turns are distilled, and oversized requests are pruned to a token budget. Run it as a proxy, an MCP server, a CLI, or a plain Python library.
 
-[![Version](https://img.shields.io/badge/version-0.9.2-2f6f5e)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.9.3-2f6f5e)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13%2B-informational)](pyproject.toml)
 [![Protocols](https://img.shields.io/badge/API-Anthropic%20%7C%20OpenAI%20%7C%20Ollama-1a1a2e)](#overview)
@@ -165,7 +165,7 @@ stores every dropped byte for exact recall.
 | Tool-result dedup | on | `SLIMTOKEN_MINIFY_DEDUP=0` | Once a byte-identical repeat is older than the newest `SLIMTOKEN_KEEP_LAST` messages it becomes a short pointer to the first copy. A result the model has just asked for is always served whole |
 | Distill old turns | on | `SLIMTOKEN_MINIFY_DISTILL=0` | Old assistant prose beyond the newest four turns is compressed to extractive summaries; code and JSON are exempt |
 | Token budget | on (131,072) | `SLIMTOKEN_MINIFY_BUDGET=<n>` | Prunes whole turns without splitting tool_use/tool_result pairs |
-| Tool-schema minify | off | `SLIMTOKEN_MINIFY_TOOLS=1` | Drops redundant JSON-schema fields from tool definitions |
+| Tool-schema minify | off | `SLIMTOKEN_MINIFY_TOOLS=1` | Tidies whitespace in long tool descriptions; schemas are untouched |
 | System-prompt minify | off | `SLIMTOKEN_MINIFY_SYSTEM=1` | Shrinks the system prompt; fenced code stays verbatim |
 | Message minify | off | `SLIMTOKEN_MINIFY_MESSAGES=1` | Collapses blank lines outside code fences |
 | Output caps | off | `SLIMTOKEN_MAX_TOKENS` / `SLIMTOKEN_STOP` | Caps or truncates streamed completions |

@@ -103,10 +103,22 @@ def test_tool_keeps_instructions_and_parameters():
         "title": {"type": "string", "title": "Title"}}}}
     out = minify_tool(t, set())
     assert out["description"] == desc
-    assert out["input_schema"] == {"properties": {"title": {"type": "string"}}}
+    assert out["input_schema"] == t["input_schema"]
 
 
 def test_failure_forwards_the_original(monkeypatch):
     monkeypatch.setattr(proxy.adapters, "from_canonical", lambda *a: 1 / 0)
     raw = json.dumps({"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "x"}]}).encode()
     assert proxy._minify_body(raw, "openai") == raw
+
+
+def test_dedup_off_switch_is_obeyed(monkeypatch):
+    from slimtoken.pipeline import minify_request
+    from slimtoken.profiles import build_config
+    monkeypatch.setenv("SLIMTOKEN_MODE", "code")
+    monkeypatch.setenv("SLIMTOKEN_MINIFY_DEDUP", "0")
+    monkeypatch.setenv("SLIMTOKEN_MINIFY_DISTILL", "0")
+    big = "same result line\n" * 60
+    msgs = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": str(i), "content": big}]} for i in range(30)]
+    out, _ = minify_request({"messages": msgs}, build_config())
+    assert all("omitted" not in str(m) for m in out["messages"])

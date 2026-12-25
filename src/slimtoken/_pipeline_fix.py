@@ -130,7 +130,8 @@ def minify_request(body: dict, cfg):
         return _NATIVE.minify_request(body, cfg)
     cfg = copy.copy(cfg)
     stages = set(getattr(cfg, "enabled_stages") or set())
-    if "dedup" in stages:
+    dedup_on = "dedup" in stages  # SLIMTOKEN_MINIFY_DEDUP=0 must really turn it off
+    if dedup_on:
         stages.discard("dedup")
         cfg.enabled_stages = stages
     out, stats = _NATIVE.minify_request(body, cfg)
@@ -149,7 +150,7 @@ def minify_request(body: dict, cfg):
             store_func = art.store
         except Exception:
             store_func = None
-        if store_func is not None:
+        if dedup_on and store_func is not None:
             _dedup_append_only(messages, cfg, store_func, stats)
         # 2026-11-09: the loop-guard rides the same seam (owner-reported
         # compaction loop: an answered steering message kept re-serving as

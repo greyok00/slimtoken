@@ -69,9 +69,7 @@ def test_tools():
     check("tool name kept", t["name"] == "Read")
     check("required kept", t["input_schema"]["required"] == ["f"])
     check("enum kept", "enum" in t["input_schema"])
-    check("title dropped", "title" not in t["input_schema"])
-    check("$comment dropped", "$comment" not in t["input_schema"])
-    check("examples dropped", "examples" not in t["input_schema"]["properties"]["f"])
+    check("schema untouched", t["input_schema"] == tools[0]["input_schema"])
     check("every example kept", t["description"].count("```") == 4)
 
 def test_system_and_budget():
