@@ -8,7 +8,7 @@
 
 It rewrites each request before it leaves your machine: duplicate tool output is collapsed to a short pointer, old turns are distilled, and oversized requests are pruned to a token budget. Run it as a proxy, an MCP server, a CLI, or a plain Python library.
 
-[![Version](https://img.shields.io/badge/version-0.9.1-2f6f5e)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.9.2-2f6f5e)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13%2B-informational)](pyproject.toml)
 [![Protocols](https://img.shields.io/badge/API-Anthropic%20%7C%20OpenAI%20%7C%20Ollama-1a1a2e)](#overview)
@@ -162,7 +162,7 @@ stores every dropped byte for exact recall.
 
 | Stage | Default | Toggle | What it does |
 |---|---|---|---|
-| Tool-result dedup | on | `SLIMTOKEN_MINIFY_DEDUP=0` | A byte-identical repeat is replaced with a short pointer at its later position; the last copy stays |
+| Tool-result dedup | on | `SLIMTOKEN_MINIFY_DEDUP=0` | Once a byte-identical repeat is older than the newest `SLIMTOKEN_KEEP_LAST` messages it becomes a short pointer to the first copy. A result the model has just asked for is always served whole |
 | Distill old turns | on | `SLIMTOKEN_MINIFY_DISTILL=0` | Old assistant prose beyond the newest four turns is compressed to extractive summaries; code and JSON are exempt |
 | Token budget | on (131,072) | `SLIMTOKEN_MINIFY_BUDGET=<n>` | Prunes whole turns without splitting tool_use/tool_result pairs |
 | Tool-schema minify | off | `SLIMTOKEN_MINIFY_TOOLS=1` | Drops redundant JSON-schema fields from tool definitions |
@@ -171,15 +171,17 @@ stores every dropped byte for exact recall.
 | Output caps | off | `SLIMTOKEN_MAX_TOKENS` / `SLIMTOKEN_STOP` | Caps or truncates streamed completions |
 | Whole pipeline | on | `SLIMTOKEN_MINIFY=0` | Disables all rewriting for that process |
 
-Two guarantees sit on top:
+Three guarantees sit on top:
 
-1. **Prompt-cache safety.** A repeat is stubbed at its later position, so
-   earlier messages never change and exact-prefix caches stay valid. Set
-   `SLIMTOKEN_DEDUP_APPEND_ONLY=0` only to restore the pre-0.7.2 behavior.
-   The loop guard obeys the same law in reverse: it never stamps the live tail
-   turn, because a repeated short instruction at the end of the conversation
-   is a fresh turn the model must answer, not a re-feed.
-2. **Reversibility.** Every dropped byte is stored under its SHA-256 digest in
+1. **Prompt-cache safety.** A repeat is stubbed at its later position and the
+   first copy never changes, so at most the newest `SLIMTOKEN_KEEP_LAST`
+   messages are reprocessed. Set `SLIMTOKEN_DEDUP_APPEND_ONLY=0` only to
+   restore the pre-0.7.2 behavior.
+2. **Nothing the model needs is withheld.** Format conversion is lossless:
+   reasoning (`reasoning_content`, `reasoning`, `thinking`), images, tool-call
+   arguments and any field slimtoken does not know pass through unchanged. User
+   messages are never annotated unless `SLIMTOKEN_LOOPGUARD=1` is set.
+3. **Reversibility.** Every dropped byte is stored under its SHA-256 digest in
    `~/.slimtoken/artifacts` and can be recalled verbatim.
 
 ## Modes
@@ -211,6 +213,7 @@ switch overrides the mode for that one stage.
 | `SLIMTOKEN_DISTILL_INCLUDE_USER` | `1` also elides old user turns (off in `code`) |
 | `SLIMTOKEN_MINIFY_TOOL_SKIP` | Comma-separated tool names never deduplicated |
 | `SLIMTOKEN_DEDUP_APPEND_ONLY` | `1` (default) stubs later duplicates |
+| `SLIMTOKEN_LOOPGUARD` | `1` marks a repeated user turn as already answered (off by default since 0.9.2) |
 | `SLIMTOKEN_UPSTREAM` | Backend URL (default `http://127.0.0.1:8080`) |
 | `SLIMTOKEN_PORT` | Proxy listen port (default 8181) |
 | `SLIMTOKEN_HTTP2` | Opt-in HTTP/2 forwarding |
@@ -224,7 +227,7 @@ switch overrides the mode for that one stage.
 
 For provider-side prompt caching, keep the cache-safe stage set:
 `SLIMTOKEN_MINIFY_MESSAGES=0 SLIMTOKEN_MINIFY_DISTILL=0
-SLIMTOKEN_MINIFY_SYSTEM=0`. Tools, append-only dedup and the loop guard stay on.
+SLIMTOKEN_MINIFY_SYSTEM=0`. Tools and append-only dedup stay on.
 Lossy passes rewrite earlier turns and invalidate the cached prefix.
 
 ```bash

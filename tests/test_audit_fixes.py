@@ -56,7 +56,8 @@ def test_artifact_blob_permissions_owner_only(tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------ F4 append-only dedup
 def _run(body, **cfgkw):
-    cfg = pipeline.MinifyConfig(**cfgkw)
+    # keep_last=1: these cover the stub itself; fresh results are never stubbed
+    cfg = pipeline.MinifyConfig(**{"keep_last": 1, **cfgkw})
     return pipeline.minify_request(body, cfg)
 
 def test_append_only_keeps_first_copy_verbatim(tmp_path, monkeypatch):
@@ -65,6 +66,7 @@ def test_append_only_keeps_first_copy_verbatim(tmp_path, monkeypatch):
         _tu("t1"), _tr("t1", [{"type": "text", "text": BIG}]),
         _tu("t2"), _tr("t2", [{"type": "text", "text": BIG}]),
         _tu("t3"), _tr("t3", [{"type": "text", "text": BIG}]),
+        {"role": "user", "content": "next"},
     ]}
     out, st = _run(body)
     contents = [b["content"][0]["text"] if isinstance(b["content"], list) else b["content"]
@@ -118,6 +120,7 @@ def test_append_only_recall_roundtrip(tmp_path, monkeypatch):
     body = {"system": "s", "tools": [], "messages": [
         _tu("t1"), _tr("t1", [{"type": "text", "text": BIG}]),
         _tu("t2"), _tr("t2", [{"type": "text", "text": BIG}]),
+        {"role": "user", "content": "next"},
     ]}
     out, _ = _run(body)
     stub = next(b["content"][0]["text"] for m in out["messages"]
@@ -134,6 +137,7 @@ def test_append_only_plain_string_tool_result(tmp_path, monkeypatch):
         _tr("t1", BIG),
         {"role": "assistant", "content": "ok"},
         _tr("t2", BIG),
+        {"role": "assistant", "content": "ok"},
     ]}
     out, st = _run(body)
     def _block(msg):

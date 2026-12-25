@@ -304,7 +304,9 @@ def _minify_body(body: bytes, fmt: str = "anthropic") -> bytes:
             if fmt != "anthropic":
                 parsed = adapters.from_canonical(parsed, fmt)
         except Exception as e:
+            # parsed may be half-converted here: forward the untouched original.
             print(f"[proxy] minify failed (passthrough): {e}", file=sys.stderr)
+            return body
         return jdumps(parsed)
     return body
 

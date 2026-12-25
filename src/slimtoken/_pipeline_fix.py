@@ -7,7 +7,8 @@ exact-prefix (Anthropic-style / llama.cpp) prompt cache from that point on.
 
 This module implements the append-only policy instead:
   * the FIRST occurrence of a tool_result is kept byte-exact;
-  * every LATER byte-identical occurrence is replaced by a digest stub;
+  * every LATER byte-identical occurrence is replaced by a digest stub once it
+    is older than the newest ``keep_last`` messages (never while it is fresh);
   * earlier messages therefore never change, so the cached prefix stays
     valid and only the newly appended tail is (re)processed.
 
@@ -35,17 +36,17 @@ def _append_only_enabled() -> bool:
 
 
 def _iter_tool_results(messages: List[dict]):
-    """Yield every tool_result block in order (list-content or dict-content)."""
-    for m in messages:
+    """Yield (message index, block) for every tool_result block in order."""
+    for i, m in enumerate(messages):
         if not isinstance(m, dict):
             continue
         c = m.get("content")
         if isinstance(c, list):
             for b in c:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
-                    yield b
+                    yield i, b
         elif isinstance(c, dict) and c.get("type") == "tool_result":
-            yield c
+            yield i, c
 
 
 def _text_of(block) -> Tuple[object, str]:
@@ -81,7 +82,11 @@ def _dedup_append_only(messages: List[dict], cfg, store_func, stats) -> int:
     seen: Dict[str, str] = {}
     n = 0
     min_chars = getattr(cfg, "dedup_min_chars", 200) or 0
-    for block in _iter_tool_results(messages):
+    # A result the model has just asked for must reach it whole. Stubbing it
+    # ("identical to an earlier tool_result; omitted") hides the answer, so the
+    # model asks again, and loops. Only copies older than keep_last are stubbed.
+    recent = len(messages) - max(1, int(getattr(cfg, "keep_last", 8) or 0))
+    for i, block in _iter_tool_results(messages):
         shape, text = _text_of(block)
         if shape is None or len(text) < min_chars:
             continue
@@ -95,6 +100,8 @@ def _dedup_append_only(messages: List[dict], cfg, store_func, stats) -> int:
             if d:
                 seen[text] = d
             continue  # first occurrence: keep byte-exact
+        if i >= recent:
+            continue
         if not dig:
             continue  # first copy could not be stored -> never rewrite
         _put_text(block, shape, _stub(text, dig))

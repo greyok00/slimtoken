@@ -145,6 +145,8 @@ def test_dedup_stub_carries_retrievable_digest(tmp_path, monkeypatch):
     monkeypatch.setenv("SLIMTOKEN_ARTIFACT_DIR", str(tmp_path / "arts"))
     from slimtoken.pipeline import minify_request
     body = json.loads(json.dumps(_dup_body()))
+    # only results older than the newest keep_last messages are stubbed
+    body["messages"] += [{"role": "assistant", "content": "next %d" % i} for i in range(8)]
     nb, stats = minify_request(body, _dedup_cfg())
     first = nb["messages"][0]["content"][0]["content"]
     assert first == "X" * 400

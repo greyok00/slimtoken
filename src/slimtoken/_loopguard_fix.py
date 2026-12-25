@@ -31,7 +31,8 @@ apology. Message contents in code blocks and tool_result blocks are never
 touched; only assistant/user prose turns are read, and only user prose is
 written.
 
-Activation: ``SLIMTOKEN_LOOPGUARD=1`` (default ON; ``0`` disables cleanly).
+Activation: ``SLIMTOKEN_LOOPGUARD=1`` (default OFF since 0.9.2: a user who asks
+again because the work was not done was being told it was "already answered").
 Wired by :mod:`slimtoken._pipeline_fix` after the append-only dedup pass, so
 both fixes ride the same shim and every entry point (proxy, MCP, CLI)
 inherits them.
@@ -50,7 +51,7 @@ _STAMP_RE_PRIMER = "[slimtoken:"
 
 
 def _loopguard_enabled() -> bool:
-    return os.environ.get("SLIMTOKEN_LOOPGUARD", "1") not in ("0", "false", "no")
+    return os.environ.get("SLIMTOKEN_LOOPGUARD", "0") in ("1", "true", "yes")
 
 
 def _assistant_texts(messages: List[dict]):
@@ -156,7 +157,9 @@ def apply_loopguard(messages: List[dict], stats=None) -> int:
     seen_asst: set = set()
     for i, text in _assistant_texts(messages):
         t = text.strip()
-        if not t or t in seen_asst:
+        if not t:
+            continue
+        if t in seen_asst:
             # find nearest preceding user turn ≤ i and stamp the LAST one
             # whose text does not already carry the marker
             for j, shape in reversed(

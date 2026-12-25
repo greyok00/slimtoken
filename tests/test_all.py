@@ -72,7 +72,7 @@ def test_tools():
     check("title dropped", "title" not in t["input_schema"])
     check("$comment dropped", "$comment" not in t["input_schema"])
     check("examples dropped", "examples" not in t["input_schema"]["properties"]["f"])
-    check("only first example kept", t["description"].count("```") == 2)
+    check("every example kept", t["description"].count("```") == 4)
 
 def test_system_and_budget():
     sys_ = "<cold_memory>\nr1\n</cold_memory>\n\n```\ncode=x\n```\n\n\n\n\nMore."
@@ -247,6 +247,8 @@ def test_default_reduction():
         msgs.append({"role": "user", "content": [{"type": "tool_result",
                                                   "tool_use_id": "tu%d" % i, "content": big_file}]})
         msgs.append({"role": "assistant", "content": long_explain})
+    # the newest 8 messages are always served whole, so give it real history
+    msgs = [{**m} for m in msgs * 3]
     msgs.append({"role": "user", "content": "now finalize"})
     body = {"system": "You are a coding agent. " * 20, "tools": [], "messages": msgs}
     tin = _tok(body)

@@ -13,6 +13,19 @@ OLLAMA = "ollama"
 
 _REBUILD = {"messages", "tools", "system"}
 
+# Message fields the canonical form models itself. Every other field (reasoning,
+# reasoning_content, thinking, images, name, tool_name, ...) rides along under
+# "_extra" and is put back by from_canonical: a converter that drops what it does
+# not recognise takes the model's own reasoning away from it mid-task.
+_KNOWN = {"role", "content", "tool_calls", "tool_call_id"}
+
+def _extra(m: dict) -> dict:
+    return {k: v for k, v in m.items() if k not in _KNOWN and v is not None}
+
+def _has_media(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") not in (None, "text") for b in content)
+
 def detect(path: str) -> Optional[str]:
     """Detect which wire format a request path targets."""
     p = path.split("?", 1)[0].rstrip("/")
@@ -53,11 +66,14 @@ def _openai_tool_to_anthropic(t: dict) -> dict:
         "name": fn.get("name", ""),
         "description": fn.get("description", ""),
         "input_schema": fn.get("parameters", {}) or {"type": "object", "properties": {}},
+        "_fn": {k: v for k, v in fn.items() if k not in ("name", "description", "parameters")},
     }
 
 def to_canonical(body: dict, fmt: str) -> dict:
     """Convert an OpenAI or Ollama request body into canonical Anthropic format."""
     if fmt == CANONICAL or not isinstance(body, dict):
+        return body
+    if "messages" not in body:  # e.g. Ollama /api/generate: nothing to convert
         return body
     out = {k: v for k, v in body.items() if k not in _REBUILD}
 
@@ -79,16 +95,22 @@ def to_canonical(body: dict, fmt: str) -> dict:
         role = m.get("role")
         content = m.get("content")
 
-        if role == "system":
+        if role == "system" and not canon_msgs and not pending_tool_results:
             sys_parts.append(_flatten_text(content))
             continue
 
         if role == "tool":
-            pending_tool_results.append({
+            result = {
                 "type": "tool_result",
                 "tool_use_id": m.get("tool_call_id", ""),
-                "content": _flatten_text(content),
-            })
+                "content": content if _has_media(content) else _flatten_text(content),
+            }
+            extra = _extra(m)
+            if "tool_call_id" not in m:
+                extra["_no_id"] = True
+            if extra:
+                result["_extra"] = extra
+            pending_tool_results.append(result)
             continue
 
         _flush_results()
@@ -108,38 +130,33 @@ def to_canonical(body: dict, fmt: str) -> dict:
                     "id": tc.get("id", ""),
                     "name": fn.get("name", ""),
                     "input": _parse_args(raw_args),
+                    # Re-emitted verbatim: re-serialising changes spacing and
+                    # escapes, and Ollama needs an object, not a string.
+                    "_raw_args": raw_args,
+                    "_call": {k: v for k, v in tc.items() if k != "function"},
                 }
-                # an argument string that failed to parse cannot survive a
-                # parse/dumps round-trip; carry the original along so
-                # from_canonical re-emits exactly what the model produced.
-                if isinstance(raw_args, str) and isinstance(block["input"], dict) \
-                        and "_raw" in block["input"]:
-                    block["_raw_args"] = raw_args
                 blocks.append(block)
-            if blocks:
-                canon_msgs.append({"role": "assistant", "content": blocks})
+            extra = _extra(m)
+            if blocks or extra:
+                canon = {"role": "assistant", "content": blocks}
+                if extra:
+                    canon["_extra"] = extra
+                if not txt:
+                    canon["_empty"] = "" if content is not None else None
+                canon_msgs.append(canon)
             continue
 
         if role == "user":
-            if isinstance(content, list):
-                texts, extras = [], []
-                for b in content:
-                    if not isinstance(b, dict):
-                        continue
-                    if b.get("type") in (None, "text") and isinstance(b.get("text"), str):
-                        texts.append(b["text"])
-                    else:
-                        extras.append(b)
-                if extras:
-                    blocks = []
-                    if texts:
-                        blocks.append({"type": "text", "text": "".join(texts)})
-                    blocks.extend(extras)
-                    canon_msgs.append({"role": "user", "content": blocks})
-                elif texts:
-                    canon_msgs.append({"role": "user", "content": "".join(texts)})
+            if _has_media(content):
+                canon = {"role": "user", "content": content}
+            elif isinstance(content, list) and not _flatten_text(content):
+                continue
             else:
-                canon_msgs.append({"role": "user", "content": _flatten_text(content)})
+                canon = {"role": "user", "content": _flatten_text(content)}
+            extra = _extra(m)
+            if extra:
+                canon["_extra"] = extra
+            canon_msgs.append(canon)
             continue
 
         canon_msgs.append(m)
@@ -162,12 +179,15 @@ def _anthropic_tool_to_openai(t: dict) -> dict:
             "name": t.get("name", ""),
             "description": t.get("description", ""),
             "parameters": t.get("input_schema", {}) or {"type": "object", "properties": {}},
+            **(t.get("_fn") or {}),
         },
     }
 
 def from_canonical(body: dict, fmt: str) -> dict:
     """Convert a canonical Anthropic request body into the given wire format."""
     if fmt == CANONICAL or not isinstance(body, dict):
+        return body
+    if "messages" not in body:
         return body
     out = {k: v for k, v in body.items() if k not in _REBUILD}
 
@@ -190,36 +210,33 @@ def from_canonical(body: dict, fmt: str) -> dict:
         content = m.get("content")
 
         if role == "user":
+            extra = m.get("_extra") or {}
             if isinstance(content, list):
-                text_parts, tool_results, extras = [], [], []
+                rest = []
                 for b in content:
                     if not isinstance(b, dict):
                         continue
                     if b.get("type") == "tool_result":
                         tc = b.get("content", "")
-                        if isinstance(tc, list):
-                            tc = "".join(x.get("text", "") for x in tc
-                                         if isinstance(x, dict) and x.get("type") == "text")
-                        tool_results.append({
-                            "role": "tool",
-                            "tool_call_id": b.get("tool_use_id", ""),
-                            "content": tc if isinstance(tc, str) else str(tc),
-                        })
-                    elif b.get("type") in (None, "text") or "text" in b:
-                        text_parts.append(b.get("text", ""))
+                        if isinstance(tc, list) and not _has_media(tc):
+                            tc = _flatten_text(tc)
+                        bx = dict(b.get("_extra") or {})
+                        no_id = bx.pop("_no_id", False)
+                        res = {"role": "tool"}
+                        if not no_id:
+                            res["tool_call_id"] = b.get("tool_use_id", "")
+                        res["content"] = tc if isinstance(tc, (str, list)) else str(tc)
+                        res.update(bx)
+                        msgs_out.append(res)
                     else:
-                        extras.append(b)
-                msgs_out.extend(tool_results)
-                if extras:
-                    blocks = ([{"type": "text", "text": "".join(text_parts)}]
-                              if text_parts else [])
-                    blocks.extend(extras)
-                    msgs_out.append({"role": "user", "content": blocks})
-                elif text_parts:
-                    msgs_out.append({"role": "user", "content": "".join(text_parts)})
+                        rest.append(b)
+                if _has_media(rest):
+                    msgs_out.append({"role": "user", "content": rest, **extra})
+                elif rest:
+                    msgs_out.append({"role": "user", "content": _flatten_text(rest), **extra})
             else:
                 msgs_out.append({"role": "user",
-                                 "content": content if content is not None else ""})
+                                 "content": content if content is not None else "", **extra})
             continue
 
         if role == "assistant":
@@ -230,22 +247,26 @@ def from_canonical(body: dict, fmt: str) -> dict:
                         continue
                     if b.get("type") == "tool_use":
                         inp = b.get("input", {})
-                        # _raw_args is the untouched original argument string
-                        # carried through to_canonical; re-emit it verbatim.
-                        raw = b.get("_raw_args")
-                        args = raw if isinstance(raw, str) else (
-                            json.dumps(inp) if not isinstance(inp, str) else inp)
+                        if "_raw_args" in b:
+                            args = b["_raw_args"]
+                        elif fmt == OLLAMA or isinstance(inp, str):
+                            args = inp
+                        else:
+                            args = json.dumps(inp, ensure_ascii=False)
+                        call = b.get("_call")
+                        if call is None:
+                            call = {"id": b.get("id", ""), "type": "function"}
                         tool_calls.append({
-                            "id": b.get("id", ""),
-                            "type": "function",
+                            **call,
                             "function": {"name": b.get("name", ""), "arguments": args},
                         })
                     elif b.get("type") == "text" or "text" in b:
                         text_parts.append(b.get("text", ""))
                 msg: dict = {"role": "assistant"}
-                msg["content"] = "".join(text_parts) if text_parts else None
+                msg["content"] = "".join(text_parts) if text_parts else m.get("_empty")
                 if tool_calls:
                     msg["tool_calls"] = tool_calls
+                msg.update(m.get("_extra") or {})
                 msgs_out.append(msg)
             else:
                 msgs_out.append({"role": "assistant",

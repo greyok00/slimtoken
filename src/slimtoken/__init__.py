@@ -3,29 +3,9 @@
 Exposes the request minification pipeline (MinifyConfig, MinifyStats,
 minify_request) and wires in compiled fix modules when present.
 """
-"""slimtoken: a token-optimization layer for LLM requests.
-
-Exposes the request minification pipeline (MinifyConfig, MinifyStats,
-minify_request) and wires in compiled fix modules when present.
-"""
-"""slimtoken: a token-optimization layer for LLM requests.
-
-Exposes the request minification pipeline (MinifyConfig, MinifyStats,
-minify_request) and wires in compiled fix modules when present.
-"""
-"""slimtoken: a token-optimization layer for LLM requests.
-
-Exposes the request minification pipeline (MinifyConfig, MinifyStats,
-minify_request) and wires in compiled fix modules when present.
-"""
-"""slimtoken: a token-optimization layer for LLM requests.
-
-Exposes the request minification pipeline (MinifyConfig, MinifyStats,
-minify_request) and wires in compiled fix modules when present.
-"""
 import sys as _sys
 import types as _types
-__version__ = '0.9.1'
+__version__ = '0.9.2'
 
 def _wire_fixes() -> None:
     try:

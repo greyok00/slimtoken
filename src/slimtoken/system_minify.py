@@ -1,16 +1,15 @@
-"""Minify system prompts: collapse repeated banner lines and low-value text."""
+"""Minify system prompts: collapse repeated banner lines and blank space."""
 
 from __future__ import annotations
 
 import re
 
-from .context_prune import strip_low_value, collapse_whitespace
-from .message_minify import split_fences
+from .message_minify import minify_text, split_fences
 
 _BANNERISH = re.compile(r"^[=\-─│*_~#]+$")
 
 def minify_system(text: str) -> str:
-    """Strip low-value text, collapse whitespace and repeated banners in a system prompt."""
+    """Collapse blank lines, trailing spaces and repeated banners in a system prompt."""
     if not text:
         return text
     out = []
@@ -21,8 +20,10 @@ def minify_system(text: str) -> str:
             last_banner = None
             continue
 
-        seg = strip_low_value(seg)
-        seg = collapse_whitespace(seg)
+        # Whitespace only. Dropping words, "..." or indentation changes what the
+        # prompt says (paths, commands, YAML).
+        nl = "\n" if seg.endswith("\n") else ""
+        seg = minify_text(seg) + nl
 
         lines = []
         for ln in seg.split("\n"):

@@ -65,7 +65,7 @@ class MCPClient:
 def _big_request():
     big = "line %d: implementation detail here\n" * 80
     msgs = []
-    for i in range(4):
+    for i in range(8):
         msgs.append({"role": "user", "content": "please read and fix the file"})
         msgs.append({"role": "assistant",
                      "content": [{"type": "tool_use", "id": "tu%d" % i,
@@ -144,7 +144,7 @@ def test_optimize_messages():
               o["tokens_in"] > o["tokens_out"])
         check("optimize reduction_pct > 0", o["reduction_pct"] > 0,
               f"{o['reduction_pct']}%")
-        check("optimize dedup_count >= 3 (4 duplicate tool_results)",
+        check("optimize dedup_count >= 3 (8 duplicates, the newest served whole)",
               o["stats"]["dedup_count"] >= 3)
 
         out_msgs = o["messages"]
@@ -298,6 +298,7 @@ def test_optimize_openai_format():
              "tool_calls": [{"id": "call_2", "type": "function",
                              "function": {"name": "ls", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "call_2", "content": big},
+                *({"role": "assistant", "content": "next %d" % i} for i in range(8)),
         ]}
         r = c.call({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {"name": "slimtoken.optimize_messages",

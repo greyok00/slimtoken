@@ -7,6 +7,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _opt_in(monkeypatch):
+    monkeypatch.setenv("SLIMTOKEN_LOOPGUARD", "1")  # off by default since 0.9.2
+
+
 from slimtoken._loopguard_fix import (  # noqa: E402
     MARKER, apply_loopguard,
 )
@@ -99,7 +107,7 @@ def test_disabled_env_clean():
         assert lg.apply_loopguard(msgs) == 0
         assert MARKER not in _extract(msgs, 0)
     finally:
-        os.environ.pop("SLIMTOKEN_LOOPGUARD", None)
+        os.environ["SLIMTOKEN_LOOPGUARD"] = "1"
         importlib.reload(lg)
 
 
