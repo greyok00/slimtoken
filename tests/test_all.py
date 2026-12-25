@@ -971,7 +971,7 @@ def test_modes():
         check("code mode leaves user turns alone", cfg.distill_include_user is False)
         check("code mode does not elide short prose", cfg.distill_max_chars == 4096)
         check("code mode never rewrites tool results", "tool_compress" not in {f.name for f in dataclasses.fields(profiles.MinifyConfig)},
-              f"tool_compress removed from MinifyConfig (owner 2026-11-08)")
+              "tool_compress removed from MinifyConfig (owner 2026-11-08)")
 
     with env(SLIMTOKEN_MODE="realtime"):
         cfg = profiles.build_config()
