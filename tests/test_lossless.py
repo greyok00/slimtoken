@@ -74,13 +74,13 @@ def test_fresh_repeat_result_is_shown():
 
 def test_old_repeats_point_to_the_first_copy():
     msgs = [{"role": "user", "content": "go"}]
-    for i in range(10):
+    for i in range(12):
         msgs += [{"role": "assistant", "content": [{"type": "tool_use", "id": f"c{i}", "name": "b", "input": {}}]},
                  {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"c{i}", "content": BIG}]}]
     out, stats = minify_request({"messages": msgs}, MinifyConfig(keep_last=8))
     res = [m["content"][0]["content"] for m in out["messages"] if m["role"] == "user" and isinstance(m["content"], list)]
-    assert res[0] == BIG and res[-4:] == [BIG] * 4
-    assert all("identical to an earlier" in r for r in res[1:-4]) and stats.dedup_count == 5
+    assert res[0] == BIG and res[-5:] == [BIG] * 5
+    assert all("identical to an earlier" in r for r in res[1:-5]) and stats.dedup_count == 6
 
 
 def test_user_words_are_never_edited():
@@ -128,7 +128,7 @@ def test_nothing_is_written_to_disk(tmp_path, monkeypatch):
 
 
 def test_the_caller_keeps_its_own_request():
-    body = {"system": "a\n\n\n\nb", "messages": _canonical(_session(12))}
+    body = {"system": "a\n\n\n\nb", "messages": _canonical(_session(16))}
     before = copy.deepcopy(body)
     out, stats = minify_request(body, MinifyConfig())
     assert body == before and stats.dedup_count > 0 and not stats.errors
@@ -139,14 +139,14 @@ def _canonical(msgs):
 
 
 def test_the_start_of_the_request_never_changes_as_it_grows():
-    """The backend reuses its work on the part that stays the same."""
-    msgs = _canonical(_session(20))
-    before = None
-    for n in range(12, len(msgs), 2):
-        out, _ = minify_request({"messages": msgs[:n]}, MinifyConfig(keep_last=8))
-        settled = out["messages"][:n - 8]
-        assert before is None or settled[:len(before)] == before
-        before = settled
+    """The backend reuses its work on what was sent before: old repeats go in rare steps, nothing else changes."""
+    msgs = _canonical(_session(50))
+    before, changes = [], 0
+    for n in range(2, len(msgs), 2):
+        now = minify_request({"messages": msgs[:n]}, MinifyConfig(keep_last=8))[0]["messages"]
+        changes += now[:len(before)] != before
+        before = now
+    assert changes <= len(msgs) // 16
 
 
 def test_a_pointer_always_has_its_full_copy():

@@ -128,7 +128,8 @@ def test_optimize_messages():
         body = _big_request()
         r = c.call({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {"name": "slimtoken.optimize_messages",
-                               "arguments": {"messages": body["messages"],
+                               "arguments": {"messages": body["messages"] + [
+                                                 {"role": "assistant", "content": "next %d" % i} for i in range(16)],
                                              "system": body["system"],
                                              "tools": body["tools"]}}})
         o = json.loads(r["result"]["content"][0]["text"])
@@ -196,7 +197,7 @@ def test_optimize_openai_format():
              "tool_calls": [{"id": "call_2", "type": "function",
                              "function": {"name": "ls", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "call_2", "content": big},
-                *({"role": "assistant", "content": "next %d" % i} for i in range(8)),
+                *({"role": "assistant", "content": "next %d" % i} for i in range(24)),
         ]}
         r = c.call({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {"name": "slimtoken.optimize_messages",

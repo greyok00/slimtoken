@@ -23,6 +23,7 @@ from .tokencount import count_obj
 from .tool_minify import minify_tools
 
 MIN_REPEAT_CHARS = 200
+REPEAT_STEP = 16
 
 @dataclass
 class MinifyConfig:
@@ -96,10 +97,11 @@ def point_to_first_copy(messages: list, keep_last: int, stats: MinifyStats) -> l
     """Replace old repeats of a tool result by a pointer to the first copy.
 
     The first copy stays in the conversation, and so do the newest ``keep_last``
-    messages: the model always reads what it just asked for. Nothing early in
-    the request changes, so the backend's prompt cache stays valid.
+    messages: the model always reads what it just asked for. Repeats are replaced
+    in steps of 16 messages, not one by one: each replacement changes a message
+    the backend has already cached, so it is done rarely and all at once.
     """
-    recent = len(messages) - max(1, keep_last)
+    recent = (len(messages) - max(1, keep_last)) // REPEAT_STEP * REPEAT_STEP
     names: Dict[str, str] = {}
     first: Dict[str, str] = {}
     out = list(messages)

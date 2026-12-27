@@ -40,10 +40,10 @@ that read real source code:
 
 | Session | Before | After |
 |---|---:|---:|
-| The same file read four times, then more work | 24,023 | 6,248 (-74%) |
-| 30 steps, half of them reading something again | 26,675 | 17,661 (-34%) |
-| Nothing repeated | 16,365 | 16,365 (unchanged) |
-| 300 steps, far over the limit | 325,171 | 128,563 (fits again) |
+| The same file read four times, then more work | 24,047 | 6,320 (-74%) |
+| 30 steps, half of them reading something again | 12,115 | 7,682 (-37%) |
+| Nothing repeated | 8,804 | 8,804 (unchanged) |
+| 300 steps, far over the limit | 250,500 | 119,465 (fits again) |
 
 The work itself takes a few milliseconds per request.
 
@@ -161,7 +161,7 @@ curl -X POST http://127.0.0.1:8181/api/web_fetch \
 
 | Step | What it does |
 |---|---|
-| Repeats | An old tool result that is identical to an earlier one becomes a one-line pointer to that first copy. The first copy stays, and so do the newest `SLIMTOKEN_KEEP_LAST` messages: what the model just asked for is always shown whole |
+| Repeats | An old tool result that is identical to an earlier one becomes a one-line pointer to that first copy. The first copy stays, and so do the newest `SLIMTOKEN_KEEP_LAST` messages: what the model just asked for is always shown whole. Repeats are replaced a batch at a time, so the prompt cache of the backend stays valid between requests |
 | Budget | When the request is over `SLIMTOKEN_MINIFY_BUDGET` tokens, the oldest messages go. A note says so and quotes what the user first asked for. Tool calls are never separated from their results |
 | Blank space | Extra blank lines and trailing spaces go from messages, the system prompt and long tool descriptions. Code blocks, indentation and every word stay |
 
